@@ -90,9 +90,10 @@ pub fn print_status(json: &str, socket: &Path) -> Result<()> {
         "genlc's status reply carries no \"cycles\" field — is it a genlc this client knows?",
     )?;
     let volume = match scalar_field(json, "volume_db").unwrap_or("null") {
-        "null" => "not set yet (nothing sent this run)".to_string(),
+        "null" => "unknown (nothing confirmed — the adapter has not answered)".to_string(),
         value => format!("{value} dB"),
     };
+    let resync = scalar_field(json, "resync") == Some("true");
     let telemetry = container_field(json, "telemetry", '{', '}').unwrap_or_default();
     let leases = container_field(json, "leases", '[', ']')
         .map(lease_entries)
@@ -111,6 +112,9 @@ pub fn print_status(json: &str, socket: &Path) -> Result<()> {
     }
     println!("cycles  {cycles}");
     println!("volume  {volume}");
+    if resync {
+        println!("state   the monitors may still hold an older level or mute — re-sending it now");
+    }
     if leases.is_empty() {
         // An empty list means no monitor answered the probe since the daemon started;
         // `lease` forces a probe cycle instead of waiting for the next one.

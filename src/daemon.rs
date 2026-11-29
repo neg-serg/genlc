@@ -50,6 +50,9 @@ const REOPEN_DELAY: Duration = Duration::from_millis(1000);
 /// 0.56 s cycle: the first version wrote 4.7k identical lines into the journal in
 /// forty-five minutes and buried everything else.
 const LOST_LOG_EVERY: Duration = Duration::from_secs(60);
+/// Whole cycles in a row that may read nothing before the handle is called wedged.
+/// One quiet cycle is a lost reply; five (~2.8 s) is an adapter that is up but deaf.
+const SILENT_CYCLES: u32 = 5;
 
 #[derive(Default)]
 struct State {
@@ -57,10 +60,18 @@ struct State {
     /// Last telemetry frame per session, as raw bytes — the tag layout is not settled
     /// enough to decode into fields (see the plan, telemetry section).
     telemetry: std::collections::BTreeMap<u8, Vec<u8>>,
+    /// The level the monitors confirmed by taking the frame, `None` when unknown.
     volume_db: Option<f64>,
-    /// Whether the last mute round the daemon sent was `on`; `None` until one was
-    /// sent this run. `genlc mute toggle` reads it back from `status`.
+    /// Whether the monitors confirmed a mute round, `None` when unknown.
+    /// `genlc mute toggle` reads it back from `status`.
     muted: Option<bool>,
+    /// What the monitors were last told. Unlike the confirmed pair these survive a lost
+    /// handle: they are the intent the next successful cycle re-sends.
+    desired_volume_db: Option<f64>,
+    desired_muted: Option<bool>,
+    /// Set when the handle goes away or a new monitor joins: the monitors may have
+    /// missed the last frames, so the next cycle re-sends the desired state.
+    resync: bool,
     /// Whether the adapter handle is missing right now. `status` reports it so the
     /// bar and a person can tell "the monitors are quiet" from "the daemon is blind".
     adapter_lost: bool,
@@ -89,7 +100,7 @@ impl State {
             })
             .collect();
         format!(
-            "{{\"cycles\":{},\"adapter\":\"{}\",\"volume_db\":{},\"muted\":{},\"leases\":[{}],\"telemetry\":{{{}}}}}",
+            "{{\"cycles\":{},\"adapter\":\"{}\",\"volume_db\":{},\"muted\":{},\"resync\":{},\"leases\":[{}],\"telemetry\":{{{}}}}}",
             self.cycles,
             if self.adapter_lost { "lost" } else { "ok" },
             self.volume_db
@@ -98,9 +109,22 @@ impl State {
             self.muted
                 .map(|m| m.to_string())
                 .unwrap_or_else(|| "null".into()),
+            self.resync,
             leases.join(","),
             telemetry.join(",")
         )
+    }
+
+    /// Forget everything this handle confirmed. `desired_*` stays: it is the intent the
+    /// next successful cycle re-sends, which is how a monitor that missed an unmute
+    /// recovers on its own.
+    fn invalidate(&mut self) {
+        self.leases.clear();
+        self.telemetry.clear();
+        self.adapter_lost = true;
+        self.volume_db = None;
+        self.muted = None;
+        self.resync = self.desired_volume_db.is_some() || self.desired_muted.is_some();
     }
 }
 
@@ -121,6 +145,16 @@ pub fn run(socket: Option<PathBuf>) -> Result<()> {
     let socket = socket.unwrap_or_else(|| PathBuf::from(format!("{}/genlc.sock", runtime_dir())));
 
     let state = Arc::new(Mutex::new(State::default()));
+    // A restart must not leave the monitors on whatever the previous run left them at:
+    // the state file is the shared target (the CLI writes it, the bar watches it), so
+    // the daemon adopts it and re-sends it once the first leases are back.
+    if let Some(db) = read_volume_state() {
+        let mut st = state.lock().unwrap();
+        st.desired_volume_db = Some(db);
+        st.resync = true;
+        drop(st);
+        eprintln!("genlc daemon: adopting volume {db:.1} dB from the state file");
+    }
     let mut link = Link::new(&state);
 
     // Remove a socket left behind by a previous run; the daemon owns this path.
@@ -160,17 +194,36 @@ pub fn run(socket: Option<PathBuf>) -> Result<()> {
                 state.lock().unwrap().cycles += 1;
             } else {
                 let mut dead: Option<anyhow::Error> = None;
+                let mut reads = link.reads();
                 if let Some(group) = link.group() {
+                    reads = group.reads();
                     // Re-lease when the previous leases are about to lapse; the probes are cheap
                     // and a monitor that already holds our lease simply does not answer them.
                     if last_lease.elapsed() >= LEASE_GRACE
                         || state.lock().unwrap().leases.is_empty()
                     {
                         match group.take_leases() {
-                            Ok(leases) => {
+                            Ok(fresh) => {
                                 let mut st = state.lock().unwrap();
-                                if !leases.is_empty() {
-                                    st.leases = leases;
+                                if !fresh.is_empty() {
+                                    // `take_leases` reports only the monitors it has just
+                                    // leased, so replacing the list would forget every
+                                    // monitor that already held a lease — and polling it
+                                    // is the only thing keeping that lease alive. Merge
+                                    // by hardware id instead, and mark a resync: a new
+                                    // monitor missed every frame sent before it joined.
+                                    for lease in fresh {
+                                        match st
+                                            .leases
+                                            .iter_mut()
+                                            .find(|held| held.hardware_id == lease.hardware_id)
+                                        {
+                                            Some(held) => *held = lease,
+                                            None => st.leases.push(lease),
+                                        }
+                                    }
+                                    st.resync = st.desired_volume_db.is_some()
+                                        || st.desired_muted.is_some();
                                 }
                                 drop(st);
                                 last_lease = Instant::now();
@@ -188,6 +241,7 @@ pub fn run(socket: Option<PathBuf>) -> Result<()> {
                     }
 
                     if dead.is_none() {
+                        resync_state(group, &state);
                         // Poll every session we hold, and the adapter's own status, so both keep
                         // answering — this is the traffic GLM generates, and it is what keeps the
                         // monitors from dropping their leases.
@@ -222,6 +276,11 @@ pub fn run(socket: Option<PathBuf>) -> Result<()> {
                         // monitor's session).
                         let _ = group.send_and_receive(&protocol::GNetMessage::new(0x01, 0x08));
                     }
+                }
+                if dead.is_none() && link.note_reads(reads) {
+                    dead = Some(anyhow::anyhow!(
+                        "adapter answered nothing for {SILENT_CYCLES} cycles"
+                    ));
                 }
                 if let Some(error) = dead {
                     link.lose(&error, &state);
@@ -297,6 +356,10 @@ struct Link {
     retry_at: Instant,
     /// When the "adapter is away" line last went to the journal (log throttle).
     last_log: Instant,
+    /// Report count at the end of the previous cycle, and how many cycles in a row
+    /// ended at that same count. See `note_reads`.
+    last_reads: u64,
+    silent_cycles: u32,
 }
 
 impl Link {
@@ -305,6 +368,8 @@ impl Link {
             group: None,
             retry_at: Instant::now(),
             last_log: Instant::now(),
+            last_reads: 0,
+            silent_cycles: 0,
         };
         // Starting without the adapter is not fatal: the socket still answers `status`
         // with `adapter: lost` and the retry loop picks the device up whenever it
@@ -317,6 +382,28 @@ impl Link {
         self.group.as_ref()
     }
 
+    fn reads(&self) -> u64 {
+        match self.group.as_ref() {
+            Some(group) => group.reads(),
+            None => self.last_reads,
+        }
+    }
+
+    /// Count a cycle that produced no report at all.
+    ///
+    /// A healthy cycle always reads something — the adapter answers the lease probe and
+    /// its own status poll — so a streak means the handle is open but deaf, which is the
+    /// one case that still justifies reopening. A single lost reply costs nothing.
+    fn note_reads(&mut self, reads: u64) -> bool {
+        if reads != self.last_reads {
+            self.last_reads = reads;
+            self.silent_cycles = 0;
+            return false;
+        }
+        self.silent_cycles += 1;
+        self.silent_cycles >= SILENT_CYCLES
+    }
+
     /// One open attempt, logging at most once per `LOST_LOG_EVERY` unless `startup`
     /// (the first attempt must leave its reason in the journal).
     fn attempt(&mut self, state: &Arc<Mutex<State>>, startup: bool) -> bool {
@@ -324,6 +411,8 @@ impl Link {
         match protocol::HidTransport::open() {
             Ok(transport) => {
                 self.group = Some(protocol::SamGroup::new(transport));
+                self.last_reads = 0;
+                self.silent_cycles = 0;
                 let was_lost = {
                     let mut st = state.lock().unwrap();
                     let was_lost = st.adapter_lost;
@@ -344,9 +433,7 @@ impl Link {
                     self.last_log = Instant::now();
                 }
                 let mut st = state.lock().unwrap();
-                st.adapter_lost = true;
-                st.leases.clear();
-                st.telemetry.clear();
+                st.invalidate();
                 false
             }
         }
@@ -374,12 +461,12 @@ impl Link {
             self.last_log = Instant::now();
         }
         self.retry_at = Instant::now();
-        let mut st = state.lock().unwrap();
-        st.adapter_lost = true;
+        self.silent_cycles = 0;
         // Leases are sessions on the old handle: the monitors may have re-enumerated
-        // under new ones, so the next cycle has to probe rather than poll ghosts.
-        st.leases.clear();
-        st.telemetry.clear();
+        // under new ones, so the next cycle has to probe rather than poll ghosts. What
+        // they hold is unconfirmed now, and the next cycle re-sends the desired state.
+        let mut st = state.lock().unwrap();
+        st.invalidate();
     }
 
     /// Apply a level and answer the socket with what actually happened. The old
@@ -392,7 +479,10 @@ impl Link {
         };
         match result {
             Ok(()) => {
-                state.lock().unwrap().volume_db = Some(db);
+                let mut st = state.lock().unwrap();
+                st.volume_db = Some(db);
+                st.desired_volume_db = Some(db);
+                drop(st);
                 eprintln!("genlc daemon: volume {db:.1} dB");
                 format!("ok volume {db:.1} dB")
             }
@@ -409,13 +499,7 @@ impl Link {
     /// Mute or unmute and answer the socket with the outcome.
     fn mute(&mut self, on: bool, state: &Arc<Mutex<State>>) -> String {
         let result = match self.group() {
-            Some(group) => {
-                if on {
-                    group.mute()
-                } else {
-                    group.unmute()
-                }
-            }
+            Some(group) => mute_round(group, state, on),
             None => return "error adapter is not available (reconnecting); mute not sent".into(),
         };
         if let Err(error) = result {
@@ -425,31 +509,95 @@ impl Link {
             eprintln!("genlc daemon: mute failed: {error}");
             return format!("error mute failed: {error}");
         }
-        // The state `status` reports (and `genlc mute toggle` reads): only what this
-        // daemon actually sent this run.
-        state.lock().unwrap().muted = Some(on);
-        // GLM follows the adapter frame with a round to every leased session: the
-        // session's `2B` carries bit 0 (mute) plus the LED colour, and that is the
-        // frame the monitors act on (capture 2026-11-02: `2B 03` muted, `2B 04`
-        // unmuted, sent after `01 2B 01` / `01 2B 00` to the adapter).
-        let sessions: Vec<u8> = state
-            .lock()
-            .unwrap()
-            .leases
-            .iter()
-            .map(|lease| lease.session)
-            .collect();
-        let value = if on { 0x03u8 } else { 0x04u8 };
-        if let Some(group) = self.group() {
-            for session in sessions {
-                let msg = protocol::GNetMessage::new(session, 0x2B).with_data(vec![value]);
-                if let Err(error) = group.send(&msg) {
-                    eprintln!("genlc daemon: mute round to session {session:02} failed: {error}");
-                }
-            }
-        }
+        let mut st = state.lock().unwrap();
+        st.muted = Some(on);
+        st.desired_muted = Some(on);
+        drop(st);
         eprintln!("genlc daemon: mute {on}");
         format!("ok mute {}", if on { "on" } else { "off" })
+    }
+}
+
+/// Mute or unmute every leased SAM monitor the way GLM does: the adapter frame first,
+/// then one frame per session carrying bit 0 (mute) plus the LED colour, then drain the
+/// acknowledgements so the next request does not read them as its own answer.
+///
+/// The session round is the frame the monitors act on (capture 2026-11-02: `2B 03`
+/// muted, `2B 04` unmuted, sent after `01 2B 01` / `01 2B 00` to the adapter). Every
+/// session answers it, and those answers used to stay queued.
+fn mute_round(group: &protocol::SamGroup, state: &Arc<Mutex<State>>, on: bool) -> Result<()> {
+    if on {
+        group.mute()?;
+    } else {
+        group.unmute()?;
+    }
+    let sessions: Vec<u8> = state
+        .lock()
+        .unwrap()
+        .leases
+        .iter()
+        .map(|lease| lease.session)
+        .collect();
+    let value = if on { 0x03u8 } else { 0x04u8 };
+    let mut failure: Option<anyhow::Error> = None;
+    for session in sessions {
+        let msg = protocol::GNetMessage::new(session, 0x2B).with_data(vec![value]);
+        if let Err(error) = group.send(&msg) {
+            eprintln!("genlc daemon: mute round to session {session:02} failed: {error}");
+            failure = Some(error);
+        }
+    }
+    group.drain(8, Duration::from_millis(40));
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Re-send the state the monitors are supposed to hold after a lost handle or a new
+/// lease. Only the desired values are replayed, and a failed frame leaves the resync
+/// pending, so the next cycle tries again.
+fn resync_state(group: &protocol::SamGroup, state: &Arc<Mutex<State>>) {
+    let (volume, mute) = {
+        let st = state.lock().unwrap();
+        if st.resync && !st.leases.is_empty() {
+            (st.desired_volume_db, st.desired_muted)
+        } else {
+            (None, None)
+        }
+    };
+    if volume.is_none() && mute.is_none() {
+        return;
+    }
+    let mut sent = true;
+    if let Some(db) = volume
+        && let Err(error) = group.set_volume(db)
+    {
+        eprintln!("genlc daemon: resync volume failed: {error}");
+        sent = false;
+    }
+    if let Some(on) = mute
+        && let Err(error) = mute_round(group, state, on)
+    {
+        eprintln!("genlc daemon: resync mute failed: {error}");
+        sent = false;
+    }
+    let mut st = state.lock().unwrap();
+    if sent {
+        let confirmed_volume = volume.or(st.volume_db);
+        let confirmed_mute = mute.or(st.muted);
+        st.volume_db = confirmed_volume;
+        st.muted = confirmed_mute;
+        st.resync = false;
+        drop(st);
+        eprintln!(
+            "genlc daemon: resynced volume {} / mute {} to the monitors",
+            volume
+                .map(|v| format!("{v:.1} dB"))
+                .unwrap_or_else(|| "unchanged".into()),
+            mute.map(|m| m.to_string())
+                .unwrap_or_else(|| "unchanged".into())
+        );
     }
 }
 
@@ -457,13 +605,11 @@ impl Link {
 /// than a protocol-level surprise on a live bus. Only the former justifies dropping
 /// and reopening the handle: a monitor whose ack was lost must not cost the whole bus.
 fn transport_dead(error: &anyhow::Error) -> bool {
-    if error.downcast_ref::<hidapi::HidError>().is_some() {
-        return true;
-    }
-    // `receive()` reports a silent device with its own messages (no bytes, or a report
-    // short of the 64-byte frame); both mean the stream is not healthy.
-    let text = format!("{error:#}");
-    text.contains("Short HID read") || text.contains("Unexpected segment header")
+    // Only the device going away justifies dropping the handle. A missing reply is a
+    // lost frame on a live bus: the next cycle retries it, and `SILENT_CYCLES` covers an
+    // adapter that stops answering altogether. Conflating the two cleared every lease
+    // over one quiet read and left a muted monitor behind (2026-11-29).
+    error.downcast_ref::<hidapi::HidError>().is_some()
 }
 
 /// Write one plan file to the monitors this daemon holds leases on.
@@ -532,6 +678,21 @@ fn runtime_dir() -> String {
     std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".into())
 }
 
+/// The volume target the CLI and the bar share; see `state_file` in `main.rs`.
+fn volume_state_path() -> PathBuf {
+    PathBuf::from(format!("{}/genlc-volume", runtime_dir()))
+}
+
+/// The target the previous run left behind, if any. Adopted at startup so a daemon
+/// restart does not leave the monitors on a level nobody chose.
+fn read_volume_state() -> Option<f64> {
+    std::fs::read_to_string(volume_state_path())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 fn accept_loop(listener: UnixListener, tx: Sender<Cmd>, state: Arc<Mutex<State>>) {
     for stream in listener.incoming().flatten() {
         let tx = tx.clone();
@@ -598,4 +759,48 @@ fn serve(stream: UnixStream, tx: Sender<Cmd>, state: Arc<Mutex<State>>) -> Resul
         out.flush().ok();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn losing_the_handle_forgets_only_what_was_confirmed() {
+        let mut state = State {
+            volume_db: Some(-45.0),
+            muted: Some(false),
+            desired_volume_db: Some(-45.0),
+            desired_muted: Some(false),
+            ..State::default()
+        };
+        state.leases.push(protocol::Lease {
+            hardware_id: [0x12, 0x20, 0x08],
+            session: 0x03,
+        });
+        state.invalidate();
+        assert!(state.adapter_lost);
+        assert!(state.leases.is_empty());
+        assert_eq!(state.volume_db, None, "a lost handle confirms nothing");
+        assert_eq!(state.muted, None);
+        assert_eq!(state.desired_volume_db, Some(-45.0), "the intent survives");
+        assert!(state.resync, "the next cycle must re-send it");
+        let json = state.to_json();
+        assert!(json.contains("\"resync\":true"), "{json}");
+        assert!(json.contains("\"muted\":null"), "{json}");
+    }
+
+    #[test]
+    fn only_device_errors_are_transport_death() {
+        let lost_reply = anyhow::anyhow!("no matching reply within 400ms");
+        assert!(!transport_dead(&lost_reply));
+        let quiet = anyhow::anyhow!("no reply within 500ms");
+        assert!(!transport_dead(&quiet));
+        let short = anyhow::anyhow!("HID report is 63 bytes, expected 64");
+        assert!(!transport_dead(&short));
+        let device = anyhow::Error::new(hidapi::HidError::HidApiError {
+            message: "device gone".into(),
+        });
+        assert!(transport_dead(&device));
+    }
 }

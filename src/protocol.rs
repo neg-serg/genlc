@@ -4,6 +4,8 @@
 // here is a port of another implementation's source.
 use anyhow::{Context, Result};
 use hidapi::{HidApi, HidDevice};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 const VID: u16 = 0x1781;
 const PID: u16 = 0x0E39;
@@ -21,18 +23,78 @@ const CID_SOFTWARE: u8 = 0x39;
 const CID_HARDWARE: u8 = 0x22;
 const CID_BAR_CODE: u8 = 0x19;
 const GNET_TERM: u8 = 0x7E;
+/// How long one reply may take before a read reports "nothing came". A monitor
+/// answers in ~7 ms, so this is a lost-reply threshold, not a latency budget.
+const REPORT_TIMEOUT: Duration = Duration::from_millis(500);
 
-pub struct HidTransport {
-    device: HidDevice,
+/// The HID operations the transport needs, behind a trait so the reply-handling rules
+/// can be tested without an adapter. `hidapi::HidDevice` is the only real one.
+pub trait ReportDevice {
+    fn write(&self, data: &[u8]) -> Result<usize>;
+    fn read_timeout(&self, buf: &mut [u8], timeout_ms: i32) -> Result<usize>;
 }
 
-impl HidTransport {
+impl ReportDevice for HidDevice {
+    fn write(&self, data: &[u8]) -> Result<usize> {
+        HidDevice::write(self, data).map_err(Into::into)
+    }
+
+    fn read_timeout(&self, buf: &mut [u8], timeout_ms: i32) -> Result<usize> {
+        HidDevice::read_timeout(self, buf, timeout_ms).map_err(Into::into)
+    }
+}
+
+pub struct HidTransport<D: ReportDevice = HidDevice> {
+    device: D,
+    /// Reports actually read since the handle was opened. The daemon compares it
+    /// between cycles to tell a quiet bus from a wedged adapter.
+    reads: AtomicU64,
+}
+
+impl HidTransport<HidDevice> {
     pub fn open() -> Result<Self> {
         let api = HidApi::new().context("Failed to initialize HID API")?;
         let device = api
             .open(VID, PID)
             .context("GLM USB adapter not found (VID:0x1781 PID:0x0E39)")?;
-        Ok(Self { device })
+        Ok(Self {
+            device,
+            reads: AtomicU64::new(0),
+        })
+    }
+}
+
+impl<D: ReportDevice> HidTransport<D> {
+    /// A transport over an already-open device. Tests use it; a real run goes through
+    /// `open`, which picks the adapter by VID/PID.
+    #[cfg(test)]
+    pub fn from_device(device: D) -> Self {
+        Self {
+            device,
+            reads: AtomicU64::new(0),
+        }
+    }
+
+    /// Successful report reads since the handle was opened.
+    pub fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    /// One 64-byte report, or `None` when the adapter stayed quiet for `timeout_ms`.
+    ///
+    /// hidapi reports a read timeout as a zero-length read. That is a quiet bus, not a
+    /// dead handle: a reply can be lost, and only the caller knows whether to retry.
+    fn read_report(&self, timeout_ms: i32) -> Result<Option<Vec<u8>>> {
+        let mut buf = vec![0u8; 64];
+        let n = self.device.read_timeout(&mut buf, timeout_ms)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if n != 64 {
+            anyhow::bail!("HID report is {n} bytes, expected 64");
+        }
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(buf))
     }
 
     /// Apply PPP byte stuffing (escape 0x7D and 0x7E)
@@ -68,20 +130,26 @@ impl HidTransport {
         Ok(())
     }
 
-    /// Reassemble the reply from 64-byte reports: each report starts with its
+    /// Reassemble one GNet reply from 64-byte reports: each report starts with its
     /// payload length (63), the join drops that byte, and the trailing padding is
     /// stripped before PPP destuffing.
-    pub fn receive(&self) -> Result<Vec<u8>> {
+    ///
+    /// `Ok(None)` means no report arrived within the read timeout: a lost reply on a
+    /// live bus. Only a device error is a transport failure.
+    pub fn receive(&self) -> Result<Option<Vec<u8>>> {
+        self.receive_within(REPORT_TIMEOUT)
+    }
+
+    pub fn receive_within(&self, timeout: Duration) -> Result<Option<Vec<u8>>> {
+        let timeout_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
         let mut segments: Vec<Vec<u8>> = Vec::new();
         loop {
             if segments.len() >= 3 {
                 anyhow::bail!("Max response segments (3) exceeded");
             }
-            let mut buf = vec![0u8; 64];
-            let n = self.device.read_timeout(&mut buf, 500)?;
-            if n != 64 {
-                anyhow::bail!("Short HID read: {} bytes (expected 64)", n);
-            }
+            let Some(buf) = self.read_report(timeout_ms)? else {
+                return Ok(None);
+            };
             // First byte = remaining payload len in this packet (always 63)
             if buf[0] != 63 {
                 anyhow::bail!("Unexpected segment header: {} (expected 63)", buf[0]);
@@ -114,7 +182,7 @@ impl HidTransport {
                         i += 1;
                     }
                 }
-                return Ok(destuffed);
+                return Ok(Some(destuffed));
             }
             segments.push(buf);
         }
@@ -494,20 +562,45 @@ fn db_to_sint24(db: f64) -> i32 {
     (ratio * 8_388_607.0) as i32
 }
 
-pub struct SamGroup {
-    transport: HidTransport,
+pub struct SamGroup<D: ReportDevice = HidDevice> {
+    transport: HidTransport<D>,
 }
 
-impl SamGroup {
-    pub fn new(transport: HidTransport) -> Self {
+impl<D: ReportDevice> SamGroup<D> {
+    pub fn new(transport: HidTransport<D>) -> Self {
         Self { transport }
+    }
+
+    /// Successful report reads since the handle was opened.
+    pub fn reads(&self) -> u64 {
+        self.transport.reads()
     }
 
     /// Read one reply if one is already waiting, without failing when it is not.
     /// Used while pacing a settings block: a monitor answers within ~7 ms, so a short
     /// timeout between frames is enough to collect the acknowledgements.
     pub fn try_receive(&self) -> Option<Vec<u8>> {
-        self.transport.receive().ok()
+        self.transport.receive().ok().flatten()
+    }
+
+    /// `try_receive` with an explicit wait, for draining acknowledgements.
+    pub fn try_receive_within(&self, timeout: Duration) -> Option<Vec<u8>> {
+        self.transport.receive_within(timeout).ok().flatten()
+    }
+
+    /// Discard up to `max` pending replies, stopping at the first quiet read.
+    ///
+    /// A broadcast mute makes every leased session answer, and those answers belong to
+    /// no request that will follow them. Left queued they shift every later answer onto
+    /// the wrong request: on 2026-11-29 an unmute round was followed by a lease probe
+    /// that read nothing, the daemon called that a dead handle, and a monitor kept the
+    /// mute it had just been sent — the silent right speaker this drain prevents.
+    pub fn drain(&self, max: usize, timeout: Duration) -> usize {
+        let mut drained = 0;
+        while drained < max && self.try_receive_within(timeout).is_some() {
+            drained += 1;
+        }
+        drained
     }
 
     /// Send one frame and read exactly one reply.
@@ -520,7 +613,9 @@ impl SamGroup {
     /// every reply one request behind.
     pub fn send_and_receive(&self, msg: &GNetMessage) -> Result<Frame> {
         self.transport.send(msg)?;
-        let raw = self.transport.receive()?;
+        let Some(raw) = self.transport.receive()? else {
+            anyhow::bail!("no reply within {:?}", REPORT_TIMEOUT);
+        };
         decode_frame(&raw)
     }
 
@@ -540,12 +635,14 @@ impl SamGroup {
         self.transport.send(msg)?;
         let start = std::time::Instant::now();
         loop {
-            let raw = self.transport.receive()?;
-            if let Ok(frame) = decode_frame(&raw) {
-                if accept(&frame) {
-                    return Ok(frame);
-                }
+            if let Some(raw) = self.transport.receive()?
+                && let Ok(frame) = decode_frame(&raw)
+                && accept(&frame)
+            {
+                return Ok(frame);
             }
+            // A silent read waits out its timeout; the deadline decides when a reply is
+            // given up on. That error is transient by design: the bus is alive.
             if start.elapsed() > deadline {
                 anyhow::bail!("no matching reply within {deadline:?}");
             }
@@ -628,11 +725,7 @@ impl SamGroup {
         // one reply per request, so the buffer should be empty. Anything left over means
         // an earlier request went unanswered; clear it once here rather than letting it
         // be read as a probe answer (a 10-byte telemetry frame used to be).
-        for _ in 0..4 {
-            if self.transport.receive().is_err() {
-                break;
-            }
-        }
+        self.drain(8, Duration::from_millis(40));
         // A bus holds at most a few dozen monitors; more probes than that means the
         // adapter keeps answering with hardware ids we cannot lease (a stuck monitor),
         // and looping forever would be worse than reporting it.
@@ -689,7 +782,9 @@ impl SamGroup {
     /// (GLM in the Windows VM, usually) — not that the bus is empty.
     pub fn probe(&self) -> Result<Option<[u8; 3]>> {
         self.transport.send(&probe_message())?;
-        let raw = self.transport.receive()?;
+        let Some(raw) = self.transport.receive()? else {
+            anyhow::bail!("no probe answer within {:?}", REPORT_TIMEOUT);
+        };
         let frame = decode_frame(&raw)?;
         parse_probe_answer(&frame)
     }
@@ -708,7 +803,11 @@ impl SamGroup {
                 vec![]
             });
             self.transport.send(&msg)?;
-            match self.transport.receive().and_then(|raw| reply_text(&raw)) {
+            let reply = self.transport.receive().and_then(|raw| match raw {
+                Some(raw) => reply_text(&raw),
+                None => anyhow::bail!("no reply within {:?}", REPORT_TIMEOUT),
+            });
+            match reply {
                 Ok(text) => println!("	{}: {}", label, text),
                 Err(e) => eprintln!("	{}: error ({})", label, e),
             }
@@ -720,14 +819,164 @@ impl SamGroup {
         let msg = GNetMessage::new(addr, 0x08);
         self.transport.send(&msg)?;
         match self.transport.receive() {
-            Ok(raw) => {
+            Ok(Some(raw)) => {
                 if raw.len() < 2 {
                     anyhow::bail!("Short response");
                 }
                 println!("[{}] {} bytes: {:02x?}", raw[0], raw.len(), &raw);
             }
+            Ok(None) => eprintln!("no response within {REPORT_TIMEOUT:?}"),
             Err(e) => eprintln!("no response: {e}"),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    /// What the fake device returns on one read.
+    enum Step {
+        Report(Vec<u8>),
+        Silent,
+        Fail,
+    }
+
+    struct ScriptedDevice {
+        steps: RefCell<VecDeque<Step>>,
+    }
+
+    impl ScriptedDevice {
+        fn new(steps: Vec<Step>) -> Self {
+            Self {
+                steps: RefCell::new(steps.into()),
+            }
+        }
+    }
+
+    impl ReportDevice for ScriptedDevice {
+        fn write(&self, _data: &[u8]) -> Result<usize> {
+            Ok(64)
+        }
+
+        fn read_timeout(&self, buf: &mut [u8], _timeout_ms: i32) -> Result<usize> {
+            match self.steps.borrow_mut().pop_front() {
+                Some(Step::Report(bytes)) => {
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(bytes.len())
+                }
+                Some(Step::Fail) => Err(hidapi::HidError::HidApiError {
+                    message: "device gone".into(),
+                }
+                .into()),
+                Some(Step::Silent) | None => Ok(0),
+            }
+        }
+    }
+
+    /// One 64-byte report carrying `msg`, as the adapter would send it.
+    fn report(msg: &GNetMessage) -> Vec<u8> {
+        let mut report = vec![63u8];
+        report.extend_from_slice(&HidTransport::<ScriptedDevice>::ppp_escape(&msg.encode()));
+        report.resize(64, 0);
+        report
+    }
+
+    fn probe_answer() -> Vec<u8> {
+        report(&GNetMessage::new(0x01, 0x09).with_data(vec![0x12, 0x20, 0x08]))
+    }
+
+    fn is_probe_answer(frame: &Frame) -> bool {
+        frame.address == 0x01
+            && (frame.opcode == 0x7E || (frame.opcode == 0x09 && frame.data.len() == 3))
+    }
+
+    fn group(steps: Vec<Step>) -> SamGroup<ScriptedDevice> {
+        SamGroup::new(HidTransport::from_device(ScriptedDevice::new(steps)))
+    }
+
+    #[test]
+    fn a_silent_read_before_the_answer_is_not_a_failure() {
+        // Regression for 2026-11-29: one quiet read was `Short HID read`, which the
+        // daemon classified as a dead handle and answered by clearing every lease.
+        let g = group(vec![Step::Silent, Step::Report(probe_answer())]);
+        let frame = g
+            .send_and_match(&probe_message(), Duration::from_secs(5), is_probe_answer)
+            .expect("a probe answered after one quiet read is a normal bus");
+        assert_eq!(frame.opcode, 0x09);
+    }
+
+    #[test]
+    fn a_queued_frame_that_does_not_match_is_skipped() {
+        let stale = report(&GNetMessage::new(0x02, 0x08).with_data(vec![0x01]));
+        let g = group(vec![Step::Report(stale), Step::Report(probe_answer())]);
+        let frame = g
+            .send_and_match(&probe_message(), Duration::from_secs(5), is_probe_answer)
+            .unwrap();
+        assert_eq!(frame.opcode, 0x09);
+    }
+
+    #[test]
+    fn a_reply_that_never_comes_is_a_transient_error() {
+        let g = group(vec![Step::Silent, Step::Silent]);
+        let error = g
+            .send_and_match(&probe_message(), Duration::ZERO, is_probe_answer)
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no matching reply"),
+            "unexpected error: {error:#}"
+        );
+        assert!(
+            error.downcast_ref::<hidapi::HidError>().is_none(),
+            "a lost reply must not look like a device failure"
+        );
+    }
+
+    #[test]
+    fn a_device_error_stays_a_device_error() {
+        let g = group(vec![Step::Fail]);
+        let error = g
+            .send_and_match(&probe_message(), Duration::from_secs(1), is_probe_answer)
+            .unwrap_err();
+        assert!(
+            error.downcast_ref::<hidapi::HidError>().is_some(),
+            "a USB failure must survive as a HidError: {error:#}"
+        );
+    }
+
+    #[test]
+    fn drain_consumes_pending_replies_and_stops_at_silence() {
+        let transport = HidTransport::from_device(ScriptedDevice::new(vec![
+            Step::Report(probe_answer()),
+            Step::Report(probe_answer()),
+            Step::Silent,
+        ]));
+        let g = SamGroup::new(transport);
+        assert_eq!(g.drain(8, Duration::from_millis(1)), 2);
+        assert_eq!(g.reads(), 2);
+        assert!(g.try_receive().is_none());
+    }
+
+    #[test]
+    fn drain_is_bounded() {
+        let g = group(vec![
+            Step::Report(probe_answer()),
+            Step::Report(probe_answer()),
+            Step::Report(probe_answer()),
+        ]);
+        assert_eq!(g.drain(2, Duration::from_millis(1)), 2);
+    }
+
+    #[test]
+    fn a_short_report_is_a_protocol_error_not_silence() {
+        let g = group(vec![Step::Report(vec![63u8; 63])]);
+        let error = g
+            .send_and_match(&probe_message(), Duration::from_millis(50), is_probe_answer)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("63 bytes"), "{error:#}");
+        assert!(error.downcast_ref::<hidapi::HidError>().is_none());
     }
 }

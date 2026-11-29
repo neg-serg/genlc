@@ -56,7 +56,17 @@ one-second retry, and the leases that belonged to the old handle are cleared.
 The volume target lives in `$XDG_RUNTIME_DIR/genlc-volume` (per-session, 0700) and is written only
 after the frame actually reached the bus — the bar and the daemon both read it back. The daemon's
 predecessor wrote the file while the write to a dead handle failed, which is exactly the mismatch
-these two channels now avoid.
+these two channels now avoid. The daemon adopts the file at startup, so a restart re-applies the
+level the previous run left instead of waiting for the next keypress.
+
+Replies and failures are deliberately separate. A read that times out is a lost reply on a live bus:
+the matcher keeps waiting until its deadline, the cycle retries, and the handle stays. Only a
+`hidapi` device error — or five whole cycles that read nothing at all — drops the handle and clears
+the leases. A mute round drains the acknowledgements it provokes, and after a recovery (or when a
+new monitor joins the lease set) the daemon re-sends the desired volume and mute, because a monitor
+that missed those frames keeps its old state and can stay silent. `status` reports the confirmed
+values plus `"resync": true` while a re-send is pending; `null` there means "not confirmed", not
+"off".
 
 A user unit is enough on a single-user host:
 

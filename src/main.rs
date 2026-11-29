@@ -563,7 +563,14 @@ fn mute_command(state: MuteState) -> Result<()> {
                     "mute toggle needs the daemon (its state is the only mute bit): {error}"
                 )
             })?;
-            let muted = matches!(client::scalar_field(&reply, "muted"), Some("true"));
+            let muted = match client::scalar_field(&reply, "muted") {
+                Some("true") => true,
+                Some("false") => false,
+                _ => anyhow::bail!(
+                    "mute toggle needs a confirmed state, and the daemon reports muted: null; \
+                     say `genlc mute on` or `genlc mute off`"
+                ),
+            };
             mute_routed(!muted)
         }
     }
