@@ -36,7 +36,7 @@ rustPlatform.buildRustPackage {
 
   meta = {
     description = "Genelec SAM loudspeaker control over the GLM USB adapter";
-    homepage = "https://github.com/neg-serg/linux-glm";
+    homepage = "https://github.com/neg-serg/genlc";
     license = lib.licenses.mit;
     mainProgram = "genlc";
     platforms = lib.platforms.linux;

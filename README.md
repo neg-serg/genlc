@@ -78,7 +78,7 @@ As a flake input for a NixOS host:
 
 ```nix
 inputs.genlc = {
-  url = "github:neg-serg/linux-glm";
+  url = "github:neg-serg/genlc";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 # then: inputs.genlc.packages.${system}.default
