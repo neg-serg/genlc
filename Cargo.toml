@@ -4,8 +4,8 @@ version = "0.2.0"
 edition = "2024"
 description = "Genelec SAM loudspeaker control over the GLM USB adapter"
 license = "MIT"
-repository = "https://github.com/neg-serg/genlc"
-homepage = "https://github.com/neg-serg/genlc"
+repository = "https://github.com/neg-serg/linux-glm"
+homepage = "https://github.com/neg-serg/linux-glm"
 
 [[bin]]
 name = "genlc"
