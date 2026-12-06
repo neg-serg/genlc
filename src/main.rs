@@ -733,7 +733,7 @@ fn main() -> Result<()> {
                     "--commit needs --take: this run must lease the monitors it writes to"
                 );
             }
-            let leased = group.take_leases()?;
+            let leased = group.take_leases(0x02)?;
             if leased.is_empty() {
                 anyhow::bail!("no monitor could be leased; nothing to apply to");
             }
@@ -780,7 +780,7 @@ fn main() -> Result<()> {
         }
         Commands::Lease { take, now: _ } => {
             if take {
-                let leased = group.take_leases()?;
+                let leased = group.take_leases(0x02)?;
                 if leased.is_empty() {
                     println!("no unleased monitor answered: every monitor holds a lease");
                 }

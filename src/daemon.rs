@@ -202,7 +202,18 @@ pub fn run(socket: Option<PathBuf>) -> Result<()> {
                     if last_lease.elapsed() >= LEASE_GRACE
                         || state.lock().unwrap().leases.is_empty()
                     {
-                        match group.take_leases() {
+                        // A fresh lease must not reuse a session this host already
+                        // holds: three monitors on one session merged their telemetry
+                        // and each session poll woke a different speaker.
+                        let start_session = state
+                            .lock()
+                            .unwrap()
+                            .leases
+                            .iter()
+                            .map(|lease| lease.session)
+                            .max()
+                            .unwrap_or(0x02);
+                        match group.take_leases(start_session) {
                             Ok(fresh) => {
                                 let mut st = state.lock().unwrap();
                                 if !fresh.is_empty() {

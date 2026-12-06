@@ -745,9 +745,15 @@ impl<D: ReportDevice> SamGroup<D> {
     /// this call — it only picks up speakers nobody is controlling. It does change
     /// bus state (the monitors answer on the new sessions from now on), which is why
     /// the CLI requires an explicit `--take`.
-    pub fn take_leases(&self) -> Result<Vec<Lease>> {
+    ///
+    /// `last_session` is the last session this host already handed out (`02` when it
+    /// holds none); the first monitor leased here starts after it. Starting at `02` on
+    /// every call gave all three monitors session `03` (2026-12-06): the leases were
+    /// real, but their telemetry collapsed into a single key and every session poll woke
+    /// whichever monitor answered first.
+    pub fn take_leases(&self, last_session: u8) -> Result<Vec<Lease>> {
         let mut leased: Vec<Lease> = Vec::new();
-        let mut session = 0x02u8;
+        let mut session = last_session;
         // Only the socket-owning daemon runs this, and it keeps the stream aligned with
         // one reply per request, so the buffer should be empty. Anything left over means
         // an earlier request went unanswered; clear it once here rather than letting it
@@ -1038,6 +1044,24 @@ mod tests {
         g.send_and_match(&probe_message(), Duration::from_secs(5), is_probe_answer)
             .unwrap();
         assert_eq!(writes.get(), 3, "one send plus one repeat per silent read");
+    }
+
+    #[test]
+    fn a_lease_starts_after_the_last_session_in_use() {
+        // Every cycle used to start at `02`, so all three monitors came back on session
+        // `03`; the caller's last session decides where the next lease runs.
+        let probe = report(&GNetMessage::new(0x01, 0x09).with_data(vec![0x12, 0x75, 0x29]));
+        let ack = report(&GNetMessage::new(0x01, 0x09).with_data(vec![0x04]));
+        let nobody = report(&GNetMessage::new(0x01, 0x7E));
+        let g = group(vec![
+            Step::Silent,
+            Step::Report(probe),
+            Step::Report(ack),
+            Step::Report(nobody),
+        ]);
+        let leases = g.take_leases(0x03).unwrap();
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].session, 0x04, "the lease starts after 03");
     }
 
     #[test]
