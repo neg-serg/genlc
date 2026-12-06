@@ -34,6 +34,13 @@ const GNET_TERM: u8 = 0x7E;
 /// How long one reply may take before a read reports "nothing came". A monitor
 /// answers in ~7 ms, so this is a lost-reply threshold, not a latency budget.
 const REPORT_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long one read waits before the exchange repeats its request. The adapter only
+/// releases a queued answer on the next write (measured 2026-12-06), so the read window
+/// stays short and the repeat is what waits.
+const REPLY_WINDOW: Duration = Duration::from_millis(80);
+/// Cap on repeats inside one exchange: a frame the bus never answers must not turn the
+/// 400 ms lease deadline into an unbounded write loop.
+const MAX_REPEATS: usize = 16;
 
 /// The HID operations the transport needs, behind a trait so the reply-handling rules
 /// can be tested without an adapter. `hidapi::HidDevice` is the only real one.
@@ -647,18 +654,25 @@ impl<D: ReportDevice> SamGroup<D> {
     ) -> Result<Frame> {
         self.transport.send(msg)?;
         let start = std::time::Instant::now();
+        let mut repeats = 0usize;
         loop {
-            if let Some(raw) = self.transport.receive()?
+            if let Some(raw) = self.transport.receive_within(REPLY_WINDOW)?
                 && let Ok(frame) = decode_frame(&raw)
                 && accept(&frame)
             {
                 return Ok(frame);
             }
-            // A silent read waits out its timeout; the deadline decides when a reply is
-            // given up on. That error is transient by design: the bus is alive.
-            if start.elapsed() > deadline {
+            // The adapter releases a queued answer only on the next write: measured
+            // 2026-12-06, a probe was answered by the following lease offer and a lease
+            // by the next mute. A quiet read therefore means "ask again", not "wait
+            // longer" — waiting was why every lease cycle died on its 400 ms deadline
+            // while the monitors were answering. The repeat is the same frame, which the
+            // bus treats as idempotent, and the cap plus the deadline bound it.
+            repeats += 1;
+            if repeats > MAX_REPEATS || start.elapsed() > deadline {
                 anyhow::bail!("no matching reply within {deadline:?}");
             }
+            self.transport.send(msg)?;
         }
     }
 
@@ -860,8 +874,9 @@ impl<D: ReportDevice> SamGroup<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
+    use std::rc::Rc;
 
     /// What the fake device returns on one read.
     enum Step {
@@ -872,18 +887,32 @@ mod tests {
 
     struct ScriptedDevice {
         steps: RefCell<VecDeque<Step>>,
+        writes: Rc<Cell<usize>>,
     }
 
     impl ScriptedDevice {
         fn new(steps: Vec<Step>) -> Self {
-            Self {
-                steps: RefCell::new(steps.into()),
-            }
+            let (device, _) = Self::with_counter(steps);
+            device
+        }
+
+        /// The device plus a handle on its write count, for the tests that care whether
+        /// an exchange repeated its request.
+        fn with_counter(steps: Vec<Step>) -> (Self, Rc<Cell<usize>>) {
+            let writes = Rc::new(Cell::new(0));
+            (
+                Self {
+                    steps: RefCell::new(steps.into()),
+                    writes: Rc::clone(&writes),
+                },
+                writes,
+            )
         }
     }
 
     impl ReportDevice for ScriptedDevice {
         fn write(&self, _data: &[u8]) -> Result<usize> {
+            self.writes.set(self.writes.get() + 1);
             Ok(64)
         }
 
@@ -993,6 +1022,22 @@ mod tests {
             Step::Report(probe_answer()),
         ]);
         assert_eq!(g.drain(2, Duration::from_millis(1)), 2);
+    }
+
+    #[test]
+    fn a_silent_bus_makes_the_request_repeat() {
+        // The adapter delivers a queued answer only after the next write, so a quiet read
+        // has to be followed by the same request; waiting alone was the lease cycle's
+        // dead end (2026-12-06: the monitors answered, the daemon still saw no reply).
+        let (device, writes) = ScriptedDevice::with_counter(vec![
+            Step::Silent,
+            Step::Silent,
+            Step::Report(probe_answer()),
+        ]);
+        let g = SamGroup::new(HidTransport::from_device(device));
+        g.send_and_match(&probe_message(), Duration::from_secs(5), is_probe_answer)
+            .unwrap();
+        assert_eq!(writes.get(), 3, "one send plus one repeat per silent read");
     }
 
     #[test]
