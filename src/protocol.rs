@@ -19,9 +19,17 @@ const CID_START_VOLUME: u8 = 0x21;
 #[allow(dead_code)]
 const CID_VOLUME_IF: u8 = 0x1D;
 const CID_WAKEUP: u8 = 0x3A;
-const CID_SOFTWARE: u8 = 0x39;
-const CID_HARDWARE: u8 = 0x22;
-const CID_BAR_CODE: u8 = 0x19;
+/// Adapter identity string: `GLM Adapter 0 0000 0103 05053`.
+const CID_SOFTWARE: u8 = 0x22;
+/// Serial/hardware code: `H99999F000`, answered only when the request carries `01`.
+const CID_HARDWARE: u8 = 0x19;
+/// System info: model, version, hardware revision and build date, as one bar code.
+const CID_BAR_CODE: u8 = 0x39;
+
+// The identity CIDs were first named from reads that came back one request behind, so
+// each name sat one step off its CID (2026-12-06): `0x22` answered the version string,
+// `0x39` the bar code and `0x19` the serial. The lag made the labels look right, and
+// the garbage appeared once the stream lined up again.
 const GNET_TERM: u8 = 0x7E;
 /// How long one reply may take before a read reports "nothing came". A monitor
 /// answers in ~7 ms, so this is a lost-reply threshold, not a latency budget.
@@ -422,20 +430,25 @@ pub fn tag_value_signed(value: u32) -> i32 {
     value as i32
 }
 
-/// The ASCII payload of a reply: after destuffing a reply has the shape
-/// `[address][opcode][data ...][crc:2][0x7E]`. Returns an error instead of
-/// slicing out of bounds when a reply is too short to carry a payload — the
-/// adapter's "no monitor answered" frame `01 7E` is exactly such a reply, and
-/// discovering monitors used to panic on it.
-fn reply_text(raw: &[u8]) -> Result<String> {
-    const HEADER: usize = 2; // address + opcode
-    const TRAILER: usize = 3; // CRC (2 bytes, big-endian) + the 0x7E flag
-    if raw.len() < HEADER + TRAILER {
-        anyhow::bail!("reply too short for a payload: {} bytes", raw.len());
+/// One identity field for `genlc diagnose`.
+///
+/// Every field is ASCII padded with a trailing NUL or spaces, and the padding is part
+/// of the payload, so trim it first: with the NUL in place every field looked binary.
+/// A payload that is not text after all is printed as hex — rendering it through
+/// `from_utf8_lossy` is what once put control characters into the `hardware:` line.
+fn describe_payload(data: &[u8]) -> String {
+    let end = data
+        .iter()
+        .rposition(|b| *b != b' ' && *b != 0)
+        .map_or(0, |last| last + 1);
+    let body = &data[..end];
+    if body.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+        return String::from_utf8_lossy(body).to_string();
     }
-    Ok(String::from_utf8_lossy(&raw[HEADER..raw.len() - TRAILER])
-        .trim_end_matches('\0')
-        .to_string())
+    body.iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Undo the PPP byte stuffing that the adapter and the host apply to payloads and
@@ -789,6 +802,28 @@ impl<D: ReportDevice> SamGroup<D> {
         parse_probe_answer(&frame)
     }
 
+    /// One identity field, asked twice.
+    ///
+    /// The adapter answers one exchange behind: a write releases whatever the previous
+    /// request queued (the daemon's last poll, the previous field, or half of a long
+    /// answer), so a single read here labelled the wrong bytes as this field — that is
+    /// how half a bar code ended up on the `hardware:` line (2026-12-06). The first
+    /// write flushes the queue and its answer is dropped; the second one is answered by
+    /// this query. A frame that fails its CRC is never printed either way.
+    fn identity_field(&self, cid: u8) -> Result<String> {
+        let msg = GNetMessage::new(1, cid).with_data(if cid == CID_HARDWARE {
+            vec![0x01]
+        } else {
+            vec![]
+        });
+        self.transport.send(&msg)?;
+        let _ = self.transport.receive_within(Duration::from_millis(120));
+        let frame = self.send_and_match(&msg, REPORT_TIMEOUT, |f| {
+            f.address == 0x01 && f.opcode == 0x09
+        })?;
+        Ok(describe_payload(&frame.data))
+    }
+
     pub fn discover(&self) -> Result<()> {
         // Query adapter
         println!("[1] GLM Adapter");
@@ -797,19 +832,9 @@ impl<D: ReportDevice> SamGroup<D> {
             (CID_SOFTWARE, "software"),
             (CID_BAR_CODE, "bar code"),
         ] {
-            let msg = GNetMessage::new(1, cid).with_data(if cid == CID_BAR_CODE {
-                vec![0x01]
-            } else {
-                vec![]
-            });
-            self.transport.send(&msg)?;
-            let reply = self.transport.receive().and_then(|raw| match raw {
-                Some(raw) => reply_text(&raw),
-                None => anyhow::bail!("no reply within {:?}", REPORT_TIMEOUT),
-            });
-            match reply {
-                Ok(text) => println!("	{}: {}", label, text),
-                Err(e) => eprintln!("	{}: error ({})", label, e),
+            match self.identity_field(cid) {
+                Ok(value) => println!("\t{label}: {value}"),
+                Err(error) => eprintln!("\t{label}: error ({error})"),
             }
         }
         Ok(())
@@ -978,5 +1003,40 @@ mod tests {
             .unwrap_err();
         assert!(format!("{error:#}").contains("63 bytes"), "{error:#}");
         assert!(error.downcast_ref::<hidapi::HidError>().is_none());
+    }
+
+    #[test]
+    fn identity_payloads_print_as_text_or_hex() {
+        assert_eq!(
+            describe_payload(b"GLM Adapter 0 0000 0103 05053 \0"),
+            "GLM Adapter 0 0000 0103 05053"
+        );
+        let barcode = b"c-0;model-GLM Adapter;build-2022.11.10.modif  \0";
+        assert_eq!(
+            describe_payload(barcode),
+            "c-0;model-GLM Adapter;build-2022.11.10.modif"
+        );
+        // Printing these three raw revision bytes through `from_utf8_lossy` is what
+        // put control characters and stray glyphs into the old `hardware:` line.
+        assert_eq!(describe_payload(&[0x12, 0x75, 0x29]), "12 75 29");
+    }
+
+    #[test]
+    fn the_identity_answer_is_the_frame_that_validates() {
+        // The adapter broadcasts on its own and answers one request late, so the value
+        // must come from a frame addressed to `01` with a CRC that checks out.
+        let stale = report(&GNetMessage::new(0xF0, 0x1F));
+        let answer = report(
+            &GNetMessage::new(0x01, 0x09).with_data(b"GLM Adapter 0 0000 0103 05053 \0".to_vec()),
+        );
+        let g = group(vec![
+            Step::Report(stale),
+            Step::Silent,
+            Step::Report(answer),
+        ]);
+        assert_eq!(
+            g.identity_field(CID_SOFTWARE).unwrap(),
+            "GLM Adapter 0 0000 0103 05053"
+        );
     }
 }
